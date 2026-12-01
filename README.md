@@ -35,6 +35,14 @@ For a large audience, partition each month UNLOAD into 16 application-hash bucke
 
 Run `python -m pytest` for code tests and `python notebooks/validate_notebooks.py` to execute the three notebooks in synthetic mode. No synthetic score is a POC result.
 
+### Single-file alternative
+
+[`notebooks/full_scr_experiment.ipynb`](notebooks/full_scr_experiment.ipynb) runs the same three parts in one notebook. It imports all pipeline functions from [`scr_pipeline_single.py`](scr_pipeline_single.py), which contains the SQL, encoder, geometry, evaluation, I/O and Athena implementations in one file. The modular package and three original notebooks remain the maintained sources. After changing them, refresh the portable copies with `python tools/build_single_file.py` and `python notebooks/build_full_notebook.py`. The consolidated notebook uses one `DEMO`/`REAL` setting and one work directory throughout. It was executed end to end in synthetic mode.
+
+### `I` and `M` origin audit
+
+Run the numbered Athena statements in [`sql/origin_im_audit.sql`](sql/origin_im_audit.sql) one at a time. The [audit guide](docs/origin_im_audit.md) explains the interpretation and the source-owner definitions still needed. The pilot uses a sampled `20250101` SCR II partition and a scratch Parquet table; it does not establish bank availability or justify adding the two origins' balances.
+
 ## Earlier flattened-summary baseline
 
 The original single-vector autoencoder remains available as a cheap comparison. It does not produce learned month vectors or trajectories.
