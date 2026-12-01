@@ -9,13 +9,15 @@ from scr_features.features import fit, score, summarize
 from scr_features.sql import load_config, render_anchor_sql, render_fit_sql, render_sql
 
 
-def configured(tmp_path):
-    source = Path(__file__).parents[1] / "config" / "example.json"
+def configured(tmp_path, *, certified=False):
+    name = "certified_ledger.example.json" if certified else "example.json"
+    source = Path(__file__).parents[1] / "config" / name
     cfg = json.loads(source.read_text(encoding="utf-8"))
-    for adapter in ("spine", "snapshot", "authorization"):
+    for adapter in (("spine", "snapshot", "authorization") if certified else ("spine",)):
         for key, value in cfg[adapter].items():
             cfg[adapter][key] = "audit_db." + key if key == "table" else "col_" + key
-    cfg["certification"] = {key: True for key in cfg["certification"]}
+    if certified:
+        cfg["certification"] = {key: True for key in cfg["certification"]}
     cfg["application_months"] = [f"2025-{m:02d}" for m in range(1, 9)]
     cfg["source_partitions"] = ["20250101", "20250201"]
     cfg["source_origin"] = "M"
@@ -25,7 +27,7 @@ def configured(tmp_path):
 
 
 def test_sql_requires_certification_and_uses_strict_asof(tmp_path):
-    source = Path(__file__).parents[1] / "config" / "example.json"
+    source = Path(__file__).parents[1] / "config" / "certified_ledger.example.json"
     source_config = json.loads(source.read_text(encoding="utf-8"))
     source_config["source_mode"] = "certified_ledger"
     blocked = tmp_path / "blocked.json"
@@ -38,8 +40,8 @@ def test_sql_requires_certification_and_uses_strict_asof(tmp_path):
     assert "source_rows" in sql
     assert "UNKNOWN_AVAILABILITY" in sql
     assert "AMBIGUOUS_VERSION" in sql
-    assert "anomesdia IN ('20250101', '20250201')" in sql
-    assert "cod_orig_risc_bace = 'M'" in sql
+    assert 'src."anomesdia" AS VARCHAR) IN' in sql
+    assert 'src."cod_orig_risc_bace" AS VARCHAR) = \'M\'' in sql
     assert "ASSUMED_CONSULTATION" in sql
     partitioned = render_sql(cfg, "2025-01", "s3://test-bucket/partitioned/",
                              partitioned_buckets=16)
@@ -58,13 +60,16 @@ def test_sql_requires_certification_and_uses_strict_asof(tmp_path):
     assert "parent_application_id" in anchor_sql
     assert "__anchor_1" in anchor_sql
     assert "DATE_ADD('month', -1" in anchor_sql
-    certified_config = json.loads(Path(configured(tmp_path)).read_text(encoding="utf-8"))
-    certified_config["source_mode"] = "certified_ledger"
+    certified_config = json.loads(Path(configured(tmp_path, certified=True)).read_text(encoding="utf-8"))
     certified_path = tmp_path / "certified.json"
     certified_path.write_text(json.dumps(certified_config), encoding="utf-8")
     certified_sql = render_sql(load_config(certified_path), "2025-01", "s3://test-bucket/certified/")
     assert "CERTIFIED_LEDGER" in certified_sql
     assert "permitted_intervals" in certified_sql
+    changed_source = cfg.copy()
+    changed_source["scr_source"] = {**cfg["scr_source"], "person_id": "verified_person_column"}
+    changed_sql = render_sql(changed_source, "2025-01", "s3://test-bucket/changed/")
+    assert 'src."verified_person_column"' in changed_sql
     with pytest.raises(ValueError):
         render_sql(cfg, "2025-09", "s3://test-bucket/fresh/")
 

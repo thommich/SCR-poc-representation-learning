@@ -10,7 +10,21 @@ from datetime import datetime
 IDENT = re.compile(r"^[A-Za-z_][A-Za-z_0-9]*$")
 MONTH = re.compile(r"^\d{4}-\d{2}$")
 PARTITION = re.compile(r"^\d{8}$")
-SOURCE = "db_corp_dadoscadastrais_gerirriscobacen_sor_01.risco_bacen_scr_ii"
+DEFAULT_SCR_SOURCE = {
+    "table": "db_corp_dadoscadastrais_gerirriscobacen_sor_01.risco_bacen_scr_ii",
+    "person_id": "cod_idef_pess",
+    "reference_month": "txt_ano_mes_risc_bace",
+    "partition": "anomesdia",
+    "acquisition": "cod_apla_risc_bace",
+    "protocol": "cod_prco_risc_bace",
+    "consultation_raw": "dat_hor_cslt_risc_bace",
+    "record_key": "cod_chav_risc_bace",
+    "modality": "cod_moda_cred_risc_bace",
+    "origin": "cod_orig_risc_bace",
+    "institution": "cod_inst_finn_risc_bace",
+    "balance_current": "vlr_totl_cred_vncr_risc",
+    "balance_overdue": "vlr_totl_cred_vncd_risc",
+}
 
 
 def _ident(value: str, *, qualified: bool = False) -> str:
@@ -32,7 +46,11 @@ def load_config(path: str | Path) -> dict:
     mode = cfg.get("source_mode", "certified_ledger")
     if mode not in {"assumed_consultation", "certified_ledger"}:
         raise ValueError("Unknown source_mode")
-    adapters = {"spine": ("table", "application_id", "person_id", "application_time", "product", "split", "target", "target_provenance", "customer_status")}
+    cfg.setdefault("scr_source", DEFAULT_SCR_SOURCE.copy())
+    adapters = {
+        "spine": ("table", "application_id", "person_id", "application_time", "product", "split", "target", "target_provenance", "customer_status"),
+        "scr_source": tuple(DEFAULT_SCR_SOURCE),
+    }
     if mode == "certified_ledger":
         required = ("snapshot_ledger_complete", "authorization_ledger_complete", "source_snapshot_join_audited")
         for key in required:
@@ -99,9 +117,11 @@ def render_sql(cfg: dict, month: str, output_s3: str,
         return _render_assumed_sql(cfg, month, output_s3, bucket_filter=bucket_filter,
                                    partitioned_buckets=partitioned_buckets)
     s, v, a = (cfg[x] for x in ("spine", "snapshot", "authorization"))
+    source = cfg.get("scr_source", DEFAULT_SCR_SOURCE)
     sc = lambda key: _col(s, key, "p")
     vc = lambda key: _col(v, key, "v")
     ac = lambda key: _col(a, key, "a")
+    src = lambda key: _col(source, key, "src")
     partitions = ", ".join(f"'{x}'" for x in cfg["source_partitions"])
     expected_split = "TRAIN" if cfg["application_months"].index(month) < 5 else "OOT"
     consultation_ts = (
@@ -180,22 +200,22 @@ WITH spine_base AS (
         MAX(same_time_events) max_same_time_events
  FROM selected GROUP BY application_id, product
 ), source_rows AS (
- SELECT CAST(cod_idef_pess AS VARCHAR) person_id,
-        CAST(txt_ano_mes_risc_bace AS VARCHAR) scr_ref_month,
-        CAST(anomesdia AS VARCHAR) source_partition,
-        CAST(cod_apla_risc_bace AS VARCHAR) acquisition,
-        CAST(cod_prco_risc_bace AS VARCHAR) protocol,
-        CAST(dat_hor_cslt_risc_bace AS VARCHAR) consultation_raw,
-        CAST(cod_chav_risc_bace AS VARCHAR) record_key,
-        CAST(cod_moda_cred_risc_bace AS VARCHAR) modality,
-        CAST(cod_orig_risc_bace AS VARCHAR) origin,
-        CAST(cod_inst_finn_risc_bace AS VARCHAR) institution,
-        CAST(vlr_totl_cred_vncr_risc AS DOUBLE) balance_current,
-        CAST(vlr_totl_cred_vncd_risc AS DOUBLE) balance_overdue
- FROM {SOURCE}
- WHERE anomesdia IN ({partitions})
-   AND cod_orig_risc_bace = '{cfg['source_origin']}'
-   AND cod_idef_pess IN (SELECT DISTINCT person_id FROM eligible_spine)
+ SELECT CAST({src('person_id')} AS VARCHAR) person_id,
+        CAST({src('reference_month')} AS VARCHAR) scr_ref_month,
+        CAST({src('partition')} AS VARCHAR) source_partition,
+        CAST({src('acquisition')} AS VARCHAR) acquisition,
+        CAST({src('protocol')} AS VARCHAR) protocol,
+        CAST({src('consultation_raw')} AS VARCHAR) consultation_raw,
+        CAST({src('record_key')} AS VARCHAR) record_key,
+        CAST({src('modality')} AS VARCHAR) modality,
+        CAST({src('origin')} AS VARCHAR) origin,
+        CAST({src('institution')} AS VARCHAR) institution,
+        CAST({src('balance_current')} AS DOUBLE) balance_current,
+        CAST({src('balance_overdue')} AS DOUBLE) balance_overdue
+ FROM {_ident(source['table'], qualified=True)} src
+ WHERE CAST({src('partition')} AS VARCHAR) IN ({partitions})
+   AND CAST({src('origin')} AS VARCHAR) = '{cfg['source_origin']}'
+   AND CAST({src('person_id')} AS VARCHAR) IN (SELECT DISTINCT person_id FROM eligible_spine)
 ), app_coverage AS (
  SELECT p.*, a.auth_intervals, a.permitted_intervals,
         COALESCE(c.report_months, 0) report_months,
@@ -293,7 +313,9 @@ def _render_assumed_sql(cfg: dict, month: str, output_s3: str,
     detailed record. No authorization or replacement history is asserted here.
     """
     s = cfg["spine"]
+    source = cfg.get("scr_source", DEFAULT_SCR_SOURCE)
     sc = lambda key: _col(s, key, "p")
+    src = lambda key: _col(source, key, "src")
     partitions = ", ".join(f"'{x}'" for x in cfg["source_partitions"])
     bucket_select = _partitioned_bucket_clause(partitioned_buckets)
     expected_split = "TRAIN" if cfg["application_months"].index(month) < 5 else "OOT"
@@ -334,25 +356,25 @@ def _render_assumed_sql(cfg: dict, month: str, output_s3: str,
    AND CAST({sc('application_time')} AS DATE) < DATE_ADD('month', 1, DATE '{month}-01'){bucket_filter}
 """
     else:
-        parse_consult = """COALESCE(
-          TRY(DATE_PARSE(dat_hor_cslt_risc_bace, '%Y-%m-%d %H:%i:%s')),
-          TRY(DATE_PARSE(dat_hor_cslt_risc_bace, '%d.%m.%Y%H:%i:%s')),
-          TRY(DATE_PARSE(dat_hor_cslt_risc_bace, '%d.%m.%Y %H:%i:%s')))"""
+        parse_consult = f"""COALESCE(
+          TRY(DATE_PARSE(CAST({src('consultation_raw')} AS VARCHAR), '%Y-%m-%d %H:%i:%s')),
+          TRY(DATE_PARSE(CAST({src('consultation_raw')} AS VARCHAR), '%d.%m.%Y%H:%i:%s')),
+          TRY(DATE_PARSE(CAST({src('consultation_raw')} AS VARCHAR), '%d.%m.%Y %H:%i:%s')))"""
         spine_sql = f"""
- SELECT CONCAT('FIT_', TO_HEX(MD5(TO_UTF8(CAST(cod_idef_pess AS VARCHAR))))) application_id,
+ SELECT CONCAT('FIT_', TO_HEX(MD5(TO_UTF8(CAST({src('person_id')} AS VARCHAR))))) application_id,
         CAST(NULL AS VARCHAR) parent_application_id,
-        CAST(cod_idef_pess AS VARCHAR) person_id,
+        CAST({src('person_id')} AS VARCHAR) person_id,
         TIMESTAMP '{fit_anchor}' application_time,
         CAST(NULL AS TIMESTAMP) anchor_time,
         'PRETRAIN' product, 'FIT' split, CAST(NULL AS DOUBLE) target_value,
         'UNLABELED' target_provenance, 'UNKNOWN' customer_status,
         'FIT' expected_split
- FROM {SOURCE}
- WHERE anomesdia IN ({partitions})
-   AND cod_idef_pess IS NOT NULL
+ FROM {_ident(source['table'], qualified=True)} src
+ WHERE CAST({src('partition')} AS VARCHAR) IN ({partitions})
+   AND {src('person_id')} IS NOT NULL
    AND {parse_consult} < TIMESTAMP '{fit_anchor}'
-   AND MOD(FROM_BASE(SUBSTR(TO_HEX(MD5(TO_UTF8(CAST(cod_idef_pess AS VARCHAR)))), 1, 8), 16), {sample_mod}) = 0
- GROUP BY cod_idef_pess
+   AND MOD(FROM_BASE(SUBSTR(TO_HEX(MD5(TO_UTF8(CAST({src('person_id')} AS VARCHAR)))), 1, 8), 16), {sample_mod}) = 0
+ GROUP BY {src('person_id')}
 """
     sql = f"""
 WITH spine_base AS (
@@ -361,31 +383,31 @@ WITH spine_base AS (
  SELECT *, COUNT(*) OVER (PARTITION BY application_id, product) spine_duplicate_count
  FROM spine_base
 ), source_parsed AS (
- SELECT CAST(cod_idef_pess AS VARCHAR) person_id,
-        CAST(txt_ano_mes_risc_bace AS VARCHAR) scr_ref_month,
-        CAST(anomesdia AS VARCHAR) source_partition,
-        CAST(cod_apla_risc_bace AS VARCHAR) acquisition,
-        CAST(cod_prco_risc_bace AS VARCHAR) protocol,
-        CAST(dat_hor_cslt_risc_bace AS VARCHAR) consultation_raw,
+ SELECT CAST({src('person_id')} AS VARCHAR) person_id,
+        CAST({src('reference_month')} AS VARCHAR) scr_ref_month,
+        CAST({src('partition')} AS VARCHAR) source_partition,
+        CAST({src('acquisition')} AS VARCHAR) acquisition,
+        CAST({src('protocol')} AS VARCHAR) protocol,
+        CAST({src('consultation_raw')} AS VARCHAR) consultation_raw,
         COALESCE(
-          TRY(DATE_PARSE(dat_hor_cslt_risc_bace, '%Y-%m-%d %H:%i:%s')),
-          TRY(DATE_PARSE(dat_hor_cslt_risc_bace, '%d.%m.%Y%H:%i:%s')),
-          TRY(DATE_PARSE(dat_hor_cslt_risc_bace, '%d.%m.%Y %H:%i:%s'))
+          TRY(DATE_PARSE(CAST({src('consultation_raw')} AS VARCHAR), '%Y-%m-%d %H:%i:%s')),
+          TRY(DATE_PARSE(CAST({src('consultation_raw')} AS VARCHAR), '%d.%m.%Y%H:%i:%s')),
+          TRY(DATE_PARSE(CAST({src('consultation_raw')} AS VARCHAR), '%d.%m.%Y %H:%i:%s'))
         ) consultation_ts,
-        CAST(cod_chav_risc_bace AS VARCHAR) record_key,
-        CAST(cod_moda_cred_risc_bace AS VARCHAR) modality,
-        CAST(cod_orig_risc_bace AS VARCHAR) origin,
-        CAST(cod_inst_finn_risc_bace AS VARCHAR) institution,
-        CAST(vlr_totl_cred_vncr_risc AS DOUBLE) balance_current,
-        CAST(vlr_totl_cred_vncd_risc AS DOUBLE) balance_overdue
- FROM {SOURCE}
- WHERE anomesdia IN ({partitions})
-   AND cod_orig_risc_bace = '{cfg['source_origin']}'
-   AND cod_idef_pess IN (SELECT DISTINCT person_id FROM spine)
-   AND ((cod_apla_risc_bace = 'Consulta Lote'
-         AND TRY_CAST(cod_prco_risc_bace AS BIGINT) IS NOT NULL)
-        OR (cod_apla_risc_bace = 'Consulta Online'
-            AND cod_prco_risc_bace = 'Externo'))
+        CAST({src('record_key')} AS VARCHAR) record_key,
+        CAST({src('modality')} AS VARCHAR) modality,
+        CAST({src('origin')} AS VARCHAR) origin,
+        CAST({src('institution')} AS VARCHAR) institution,
+        CAST({src('balance_current')} AS DOUBLE) balance_current,
+        CAST({src('balance_overdue')} AS DOUBLE) balance_overdue
+ FROM {_ident(source['table'], qualified=True)} src
+ WHERE CAST({src('partition')} AS VARCHAR) IN ({partitions})
+   AND CAST({src('origin')} AS VARCHAR) = '{cfg['source_origin']}'
+   AND CAST({src('person_id')} AS VARCHAR) IN (SELECT DISTINCT person_id FROM spine)
+   AND (({src('acquisition')} = 'Consulta Lote'
+         AND TRY_CAST({src('protocol')} AS BIGINT) IS NOT NULL)
+        OR ({src('acquisition')} = 'Consulta Online'
+            AND {src('protocol')} = 'Externo'))
 ), source_rows AS (
  SELECT * FROM source_parsed
  WHERE consultation_ts IS NOT NULL
